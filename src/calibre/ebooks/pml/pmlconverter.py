@@ -10,7 +10,7 @@ import re
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
-from calibre import my_unichr, prepare_string_for_xml
+from calibre import my_unichr, prepare_string_for_xml, replace_entities
 from calibre.ebooks.metadata.toc import TOC
 
 if TYPE_CHECKING:
@@ -163,15 +163,16 @@ class PML_HTMLizer:
 
     def prepare_pml(self, pml: str) -> str:
         # Give Chapters the form \\*='text'text\\*. This is used for generating
-        # the TOC later.
+        # the TOC later. As the value ends at the first ", any " in the text are
+        # stored as nulls.
         pml = re.sub(
             r'(?msu)(?P<c>\\x)(?P<text>.*?)(?P=c)',
-            lambda match: '{}="{}"{}{}'.format(match.group('c'), self.strip_pml(match.group('text')), match.group('text'), match.group('c')),
+            lambda match: '{}="{}"{}{}'.format(match.group('c'), self.strip_pml(match.group('text')).replace('"', '\0'), match.group('text'), match.group('c')),
             pml,
         )
         pml = re.sub(
             r'(?msu)(?P<c>\\X[0-4])(?P<text>.*?)(?P=c)',
-            lambda match: '{}="{}"{}{}'.format(match.group('c'), self.strip_pml(match.group('text')), match.group('text'), match.group('c')),
+            lambda match: '{}="{}"{}{}'.format(match.group('c'), self.strip_pml(match.group('text')).replace('"', '\0'), match.group('text'), match.group('c')),
             pml,
         )
 
@@ -209,15 +210,15 @@ class PML_HTMLizer:
         return pml
 
     def strip_pml(self, pml: str) -> str:
-        pml = re.sub(r'\\C\d=".*"', '', pml)
-        pml = re.sub(r'\\Fn=".*"', '', pml)
-        pml = re.sub(r'\\Sd=".*"', '', pml)
-        pml = re.sub(r'\\.=".*"', '', pml)
+        pml = re.sub(r'\\C\d="[^"]*"', '', pml)
+        pml = re.sub(r'\\Fn="[^"]*"', '', pml)
+        pml = re.sub(r'\\Sd="[^"]*"', '', pml)
+        pml = re.sub(r'\\.="[^"]*"', '', pml)
         pml = re.sub(r'\\X\d', '', pml)
         pml = re.sub(r'\\S[pbd]', '', pml)
         pml = re.sub(r'\\Fn', '', pml)
-        pml = re.sub(r'\\a\d\d\d', '', pml)
-        pml = re.sub(r'\\U\d\d\d\d', '', pml)
+        pml = re.sub(r'\\a(\d{3})', lambda match: replace_entities(f'&#{match.group(1)};'), pml)
+        pml = re.sub(r'\\U([0-9a-fA-F]{4})', lambda match: my_unichr(int(match.group(1), 16)), pml)
         pml = re.sub(r'\\.', '', pml)
         pml = pml.replace('\r\n', ' ')
         pml = pml.replace('\n', ' ')
@@ -606,7 +607,8 @@ class PML_HTMLizer:
                         if c in 'XC':
                             level = line.read(1)
                         id = f'pml_toc-{len(self.toc)}'
-                        value = self.code_value(line)
+                        # The TOC has plain text, not XML
+                        value = replace_entities(self.code_value(line)).replace('\0', '"')
                         if c == 'x':
                             t = self.process_code(c, line)
                         elif c == 'X':
@@ -809,5 +811,20 @@ def find_tests() -> unittest.TestSuite:
             hizer = PML_HTMLizer()
             hizer.parse_pml('\\xOne\\x\n\\X1a\\X1\n\\X2b\\X2\n\\xTwo\\x\n\\X1c\\X1\n\\C1="d"text\n\\X0Three\\X0')
             self.assertEqual(nesting(hizer.get_toc()), [('One', [('a', [('b', [])])]), ('Two', [('c', []), ('d', [])]), ('Three', [])])
+
+        def test_pml_toc_titles(self) -> None:
+            for pml, title in {
+                '\\xCaf\\a233 \\a147\\U05d0\\U05D1\\a148\\x': 'Caf\xe9 \u201c\u05d0\u05d1\u201d',
+                '\\X1"Hello," he said\\X1': '"Hello," he said',
+                '\\xTom & Jerry <3\\x': 'Tom & Jerry <3',
+                '\\C0="Tom & Jerry <3"text': 'Tom & Jerry <3',
+                '\\x\\Q="a"Chapter \\iOne\\i\\Q="b"\\x': 'Chapter One',
+                '\\x\\q="#a"One\\q and \\q="#b"Two\\q\\x': 'One and Two',
+            }.items():
+                hizer = PML_HTMLizer()
+                hizer.parse_pml(pml)
+                self.assertEqual([item.text for item in hizer.get_toc()], [title])
+            # Quotes in the title must not repeat it in the text
+            self.assertEqual(pml_to_html('\\X0"One" two\\X0'), '<p><h2><span id="pml_toc-0"></span>"One" two</h2></p>')
 
     return unittest.defaultTestLoader.loadTestsFromTestCase(PMLInputTest)
